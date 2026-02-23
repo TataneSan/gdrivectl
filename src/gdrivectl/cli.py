@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import argparse
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -168,22 +167,67 @@ def build_rclone_mount_cmd(entry: MountEntry, foreground: bool) -> List[str]:
     return cmd
 
 
-def cmd_add(args: argparse.Namespace) -> None:
+def rclone_remote_exists(remote_name: str) -> bool:
+    require_binary("rclone")
+    proc = run(["rclone", "listremotes"], check=False, capture=True)
+    if proc.returncode != 0:
+        raise CliError("Unable to list rclone remotes. Run 'gdrivectl doctor' and verify rclone is configured.")
+    remotes = {line.rstrip(":") for line in (proc.stdout or "").splitlines() if line.strip()}
+    return remote_name in remotes
+
+
+def rclone_create_google_drive_remote(remote_name: str, scope: str, force_link: bool) -> None:
+    require_binary("rclone")
+    if ":" in remote_name:
+        raise CliError("rclone remote name must not contain ':'.")
+    cmd = ["rclone", "config", "create", remote_name, "drive", f"scope={scope}"]
+    if force_link:
+        # Force headless OAuth so rclone prints a login URL in the terminal.
+        cmd.append("config_is_local=false")
+    print("Rclone va afficher un lien OAuth Google Drive dans ce terminal.")
+    print("Ouvre le lien, connecte-toi, autorise l'acces, puis suis les instructions rclone.")
+    run(cmd, check=True, capture=False)
+
+
+def add_mount_entry(
+    *,
+    name: str,
+    remote: str,
+    mount_point: str,
+    allow_other: bool,
+    read_only: bool,
+    vfs_cache_mode: str,
+    extra_args: Optional[List[str]],
+    replace: bool = False,
+) -> MountEntry:
     cfg = load_config()
-    if args.name in cfg["mounts"]:
-        raise CliError(f"Mount '{args.name}' already exists.")
-    if ":" not in args.remote:
+    if name in cfg["mounts"] and not replace:
+        raise CliError(f"Mount '{name}' already exists.")
+    if ":" not in remote:
         raise CliError("Remote must look like an rclone remote, e.g. 'gdrive_work:' or 'gdrive_work:Folder'.")
     entry = MountEntry(
-        name=args.name,
-        remote=args.remote,
-        mount_point=str(Path(args.mount_point).expanduser()),
-        allow_other=args.allow_other,
-        vfs_cache_mode=args.vfs_cache_mode,
-        extra_args=args.extra_arg or [],
-        read_only=args.read_only,
+        name=name,
+        remote=remote,
+        mount_point=str(Path(mount_point).expanduser()),
+        allow_other=allow_other,
+        vfs_cache_mode=vfs_cache_mode,
+        extra_args=extra_args or [],
+        read_only=read_only,
     )
     set_entry(entry)
+    return entry
+
+
+def cmd_add(args: argparse.Namespace) -> None:
+    entry = add_mount_entry(
+        name=args.name,
+        remote=args.remote,
+        mount_point=args.mount_point,
+        allow_other=args.allow_other,
+        read_only=args.read_only,
+        vfs_cache_mode=args.vfs_cache_mode,
+        extra_args=args.extra_arg,
+    )
     print(f"Added mount '{entry.name}' -> {entry.remote} on {entry.mount_path}")
 
 
@@ -365,12 +409,110 @@ def cmd_show(args: argparse.Namespace) -> None:
     print(json.dumps(entry.to_dict(), indent=2, sort_keys=True))
 
 
+def cmd_setup(args: argparse.Namespace) -> None:
+    require_binary("rclone")
+    logical_name = args.name
+    remote_name = args.remote_name or f"gdrive_{logical_name}"
+    if ":" in remote_name:
+        raise CliError("Use --remote-name without ':'. Example: --remote-name gdrive_perso")
+
+    remote_path = args.remote_path.strip("/") if args.remote_path else ""
+    remote = f"{remote_name}:{remote_path}" if remote_path else f"{remote_name}:"
+    mount_point = args.mount_point or str(Path("~/Drives") / logical_name)
+
+    if rclone_remote_exists(remote_name):
+        if args.reuse_remote:
+            print(f"Remote rclone '{remote_name}' already exists, reusing it.")
+        else:
+            raise CliError(
+                f"rclone remote '{remote_name}' already exists. Use --reuse-remote or choose --remote-name."
+            )
+    else:
+        scope = "drive.readonly" if args.read_only else args.scope
+        rclone_create_google_drive_remote(remote_name, scope=scope, force_link=not args.local_browser)
+        print(f"Remote rclone '{remote_name}' created.")
+
+    entry = add_mount_entry(
+        name=logical_name,
+        remote=remote,
+        mount_point=mount_point,
+        allow_other=args.allow_other,
+        read_only=args.read_only,
+        vfs_cache_mode=args.vfs_cache_mode,
+        extra_args=args.extra_arg,
+        replace=args.replace_mount,
+    )
+    print(f"Mount config ready: {entry.name} -> {entry.remote} on {entry.mount_path}")
+
+    if args.install_service:
+        cmd_service_install(argparse.Namespace(name=logical_name, enable=True, start=False))
+        print(f"Auto-mount service installed and enabled for '{logical_name}'.")
+
+    service_will_mount_now = args.install_service and args.start_service
+
+    if args.mount_now and not service_will_mount_now:
+        cmd_mount(argparse.Namespace(name=logical_name, foreground=False))
+
+    if service_will_mount_now:
+        cmd_service_action(argparse.Namespace(name=logical_name, action="start"))
+
+    print("")
+    print("Setup termine.")
+    print(f"Acces au drive: {entry.mount_path}")
+    if args.install_service:
+        print(f"Service systemd user: {systemd_unit_name(logical_name)}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog=APP_NAME,
         description="Manage multiple Google Drive mounts on Linux using rclone + systemd user services.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    setup = sub.add_parser("setup", help="One-command setup: OAuth rclone + mount config + mount")
+    setup.add_argument("name", help="Logical mount name, e.g. perso")
+    setup.add_argument("--mount-point", help="Mount directory (default: ~/Drives/<name>)")
+    setup.add_argument("--remote-name", help="rclone remote name (default: gdrive_<name>)")
+    setup.add_argument("--remote-path", help="Optional subfolder inside the remote root")
+    setup.add_argument("--allow-other", action="store_true", help="Pass --allow-other to rclone mount")
+    setup.add_argument("--read-only", action="store_true", help="Configure mount and OAuth scope in read-only mode")
+    setup.add_argument("--scope", default="drive", help="OAuth scope for rclone remote (default: drive)")
+    setup.add_argument("--vfs-cache-mode", default="writes", help="rclone --vfs-cache-mode (default: writes)")
+    setup.add_argument("--extra-arg", action="append", help="Extra arg for rclone mount (repeatable)")
+    setup.add_argument(
+        "--reuse-remote",
+        action="store_true",
+        help="Reuse an existing rclone remote if it already exists",
+    )
+    setup.add_argument(
+        "--replace-mount",
+        action="store_true",
+        help="Replace gdrivectl mount config if the logical name already exists",
+    )
+    setup.add_argument(
+        "--local-browser",
+        action="store_true",
+        help="Let rclone try local browser auth (default shows a login link in terminal)",
+    )
+    setup.add_argument(
+        "--no-mount-now",
+        dest="mount_now",
+        action="store_false",
+        help="Do not mount immediately after setup",
+    )
+    setup.add_argument(
+        "--install-service",
+        action="store_true",
+        help="Install and enable a systemd --user auto-mount service",
+    )
+    setup.add_argument(
+        "--no-service-start",
+        dest="start_service",
+        action="store_false",
+        help="With --install-service, do not start the service immediately",
+    )
+    setup.set_defaults(func=cmd_setup, mount_now=True, start_service=True)
 
     add = sub.add_parser("add", help="Add a mount configuration")
     add.add_argument("name", help="Logical name, e.g. work")
@@ -452,4 +594,3 @@ def main() -> int:
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)
         return 130
-
