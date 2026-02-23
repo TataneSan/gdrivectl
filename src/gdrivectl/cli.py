@@ -189,6 +189,13 @@ def rclone_create_google_drive_remote(remote_name: str, scope: str, force_link: 
     run(cmd, check=True, capture=False)
 
 
+def rclone_reconnect_remote(remote_name: str) -> None:
+    require_binary("rclone")
+    print("Finalisation OAuth Google Drive (rclone config reconnect)...")
+    print("Si un lien est affiche, ouvre-le, connecte-toi, puis colle le code/token demande par rclone.")
+    run(["rclone", "config", "reconnect", f"{remote_name}:"], check=True, capture=False)
+
+
 def add_mount_entry(
     *,
     name: str,
@@ -430,6 +437,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
     else:
         scope = "drive.readonly" if args.read_only else args.scope
         rclone_create_google_drive_remote(remote_name, scope=scope, force_link=not args.local_browser)
+        rclone_reconnect_remote(remote_name)
         print(f"Remote rclone '{remote_name}' created.")
 
     entry = add_mount_entry(
@@ -451,7 +459,15 @@ def cmd_setup(args: argparse.Namespace) -> None:
     service_will_mount_now = args.install_service and args.start_service
 
     if args.mount_now and not service_will_mount_now:
-        cmd_mount(argparse.Namespace(name=logical_name, foreground=False))
+        try:
+            cmd_mount(argparse.Namespace(name=logical_name, foreground=False))
+        except CliError as exc:
+            # Some rclone versions create the remote but leave OAuth token empty until reconnect.
+            if "empty token found" not in str(exc):
+                raise
+            print("Token OAuth manquant detecte. Tentative de reconnexion automatique...")
+            rclone_reconnect_remote(remote_name)
+            cmd_mount(argparse.Namespace(name=logical_name, foreground=False))
 
     if service_will_mount_now:
         cmd_service_action(argparse.Namespace(name=logical_name, action="start"))
