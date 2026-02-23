@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+
+APP_NAME = "gdrivectl"
+CONFIG_DIR = Path.home() / ".config" / APP_NAME
+CONFIG_FILE = CONFIG_DIR / "mounts.json"
+SYSTEMD_USER_DIR = Path.home() / ".config" / "systemd" / "user"
+
+
+class CliError(Exception):
+    pass
+
+
+@dataclass
+class MountEntry:
+    name: str
+    remote: str
+    mount_point: str
+    allow_other: bool = False
+    vfs_cache_mode: str = "writes"
+    extra_args: Optional[List[str]] = None
+    read_only: bool = False
+
+    @classmethod
+    def from_dict(cls, name: str, data: Dict[str, Any]) -> "MountEntry":
+        return cls(
+            name=name,
+            remote=data["remote"],
+            mount_point=data["mount_point"],
+            allow_other=bool(data.get("allow_other", False)),
+            vfs_cache_mode=str(data.get("vfs_cache_mode", "writes")),
+            extra_args=list(data.get("extra_args", [])),
+            read_only=bool(data.get("read_only", False)),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "remote": self.remote,
+            "mount_point": self.mount_point,
+            "allow_other": self.allow_other,
+            "vfs_cache_mode": self.vfs_cache_mode,
+            "extra_args": self.extra_args or [],
+            "read_only": self.read_only,
+        }
+
+    @property
+    def mount_path(self) -> Path:
+        return Path(self.mount_point).expanduser().resolve()
+
+
+def ensure_dirs() -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def load_config() -> Dict[str, Any]:
+    ensure_dirs()
+    if not CONFIG_FILE.exists():
+        return {"version": 1, "mounts": {}}
+    try:
+        with CONFIG_FILE.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as exc:
+        raise CliError(f"Invalid config file: {CONFIG_FILE} ({exc})") from exc
+    if "mounts" not in data or not isinstance(data["mounts"], dict):
+        raise CliError(f"Config file malformed: missing 'mounts' object in {CONFIG_FILE}")
+    return data
+
+
+def save_config(config: Dict[str, Any]) -> None:
+    ensure_dirs()
+    tmp_file = CONFIG_FILE.with_suffix(".json.tmp")
+    with tmp_file.open("w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2, sort_keys=True)
+        f.write("\n")
+    tmp_file.replace(CONFIG_FILE)
+
+
+def get_entry(name: str) -> MountEntry:
+    cfg = load_config()
+    data = cfg["mounts"].get(name)
+    if not data:
+        raise CliError(f"Unknown mount '{name}'. Use '{APP_NAME} list'.")
+    return MountEntry.from_dict(name, data)
+
+
+def set_entry(entry: MountEntry) -> None:
+    cfg = load_config()
+    cfg["mounts"][entry.name] = entry.to_dict()
+    save_config(cfg)
+
+
+def remove_entry(name: str) -> None:
+    cfg = load_config()
+    if name not in cfg["mounts"]:
+        raise CliError(f"Unknown mount '{name}'.")
+    del cfg["mounts"][name]
+    save_config(cfg)
+
+
+def run(cmd: List[str], check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
+    kwargs = {"text": True}
+    if capture:
+        kwargs["stdout"] = subprocess.PIPE
+        kwargs["stderr"] = subprocess.PIPE
+    proc = subprocess.run(cmd, **kwargs)
+    if check and proc.returncode != 0:
+        stderr = (proc.stderr or "").strip() if capture else ""
+        suffix = f": {stderr}" if stderr else ""
+        raise CliError(f"Command failed ({proc.returncode}): {' '.join(cmd)}{suffix}")
+    return proc
+
+
+def require_binary(name: str) -> str:
+    path = shutil.which(name)
+    if not path:
+        raise CliError(f"Missing dependency: '{name}' is not installed or not in PATH.")
+    return path
+
+
+def is_mounted(path: Path) -> bool:
+    path_str = str(path)
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == path_str:
+                    return True
+    except FileNotFoundError:
+        pass
+    return path.is_mount()
+
+
+def systemd_unit_name(name: str) -> str:
+    return f"{APP_NAME}-{name}.service"
+
+
+def systemd_unit_path(name: str) -> Path:
+    return SYSTEMD_USER_DIR / systemd_unit_name(name)
+
+
+def build_rclone_mount_cmd(entry: MountEntry, foreground: bool) -> List[str]:
+    require_binary("rclone")
+    cmd = [
+        "rclone",
+        "mount",
+        entry.remote,
+        str(entry.mount_path),
+        "--vfs-cache-mode",
+        entry.vfs_cache_mode,
+    ]
+    if entry.allow_other:
+        cmd.append("--allow-other")
+    if entry.read_only:
+        cmd.append("--read-only")
+    if entry.extra_args:
+        cmd.extend(entry.extra_args)
+    if not foreground:
+        cmd.append("--daemon")
+    return cmd
+
+
+def cmd_add(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    if args.name in cfg["mounts"]:
+        raise CliError(f"Mount '{args.name}' already exists.")
+    if ":" not in args.remote:
+        raise CliError("Remote must look like an rclone remote, e.g. 'gdrive_work:' or 'gdrive_work:Folder'.")
+    entry = MountEntry(
+        name=args.name,
+        remote=args.remote,
+        mount_point=str(Path(args.mount_point).expanduser()),
+        allow_other=args.allow_other,
+        vfs_cache_mode=args.vfs_cache_mode,
+        extra_args=args.extra_arg or [],
+        read_only=args.read_only,
+    )
+    set_entry(entry)
+    print(f"Added mount '{entry.name}' -> {entry.remote} on {entry.mount_path}")
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    mounts = cfg["mounts"]
+    if not mounts:
+        print("No mounts configured.")
+        return
+    for name in sorted(mounts):
+        entry = MountEntry.from_dict(name, mounts[name])
+        mounted = "mounted" if is_mounted(entry.mount_path) else "not-mounted"
+        print(f"{name}\t{entry.remote}\t{entry.mount_path}\t{mounted}")
+
+
+def cmd_mount(args: argparse.Namespace) -> None:
+    entry = get_entry(args.name)
+    entry.mount_path.mkdir(parents=True, exist_ok=True)
+    if is_mounted(entry.mount_path):
+        print(f"Already mounted: {entry.mount_path}")
+        return
+    cmd = build_rclone_mount_cmd(entry, foreground=args.foreground)
+    print("Running:", " ".join(cmd))
+    run(cmd, check=True, capture=not args.foreground)
+    if not args.foreground:
+        print(f"Mounted '{entry.name}' on {entry.mount_path}")
+
+
+def cmd_umount(args: argparse.Namespace) -> None:
+    entry = get_entry(args.name)
+    path = entry.mount_path
+    if not path.exists():
+        raise CliError(f"Mount point does not exist: {path}")
+    if not is_mounted(path):
+        print(f"Not mounted: {path}")
+        return
+    candidates = [
+        ["fusermount3", "-u", str(path)],
+        ["fusermount", "-u", str(path)],
+        ["umount", str(path)],
+    ]
+    last_error = None
+    for cmd in candidates:
+        if shutil.which(cmd[0]) is None:
+            continue
+        proc = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.returncode == 0:
+            print(f"Unmounted '{entry.name}' from {path}")
+            return
+        last_error = proc.stderr.strip() or proc.stdout.strip()
+    raise CliError(f"Failed to unmount {path}. {last_error or 'No unmount utility available.'}")
+
+
+def _systemctl_user(*args: str, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
+    require_binary("systemctl")
+    return run(["systemctl", "--user", *args], check=check, capture=capture)
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    names: List[str]
+    if args.name:
+        names = [args.name]
+    else:
+        cfg = load_config()
+        names = sorted(cfg["mounts"].keys())
+    if not names:
+        print("No mounts configured.")
+        return
+    for name in names:
+        entry = get_entry(name)
+        mounted = is_mounted(entry.mount_path)
+        unit = systemd_unit_name(name)
+        service_state = "n/a"
+        service_enabled = "n/a"
+        if shutil.which("systemctl"):
+            active = _systemctl_user("is-active", unit, check=False, capture=True)
+            enabled = _systemctl_user("is-enabled", unit, check=False, capture=True)
+            service_state = (active.stdout or "").strip() or f"exit:{active.returncode}"
+            service_enabled = (enabled.stdout or "").strip() or "disabled"
+        print(
+            f"{name}: mounted={'yes' if mounted else 'no'} "
+            f"remote={entry.remote} path={entry.mount_path} "
+            f"service_active={service_state} service_enabled={service_enabled}"
+        )
+
+
+def render_systemd_unit(entry: MountEntry) -> str:
+    python_bin = Path(sys.executable).resolve()
+    exec_start = f"{python_bin} -m gdrivectl mount {entry.name} --foreground"
+    exec_stop = f"{python_bin} -m gdrivectl umount {entry.name}"
+    return f"""[Unit]
+Description=Google Drive mount ({entry.name}) via rclone
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={exec_start}
+ExecStop={exec_stop}
+Restart=on-failure
+RestartSec=5
+KillMode=none
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def cmd_service_install(args: argparse.Namespace) -> None:
+    entry = get_entry(args.name)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    unit_path = systemd_unit_path(entry.name)
+    unit_path.write_text(render_systemd_unit(entry), encoding="utf-8")
+    _systemctl_user("daemon-reload")
+    print(f"Installed user service: {unit_path}")
+    if args.enable:
+        _systemctl_user("enable", systemd_unit_name(entry.name))
+        print(f"Enabled {systemd_unit_name(entry.name)}")
+    if args.start:
+        _systemctl_user("start", systemd_unit_name(entry.name))
+        print(f"Started {systemd_unit_name(entry.name)}")
+
+
+def cmd_service_uninstall(args: argparse.Namespace) -> None:
+    unit = systemd_unit_name(args.name)
+    unit_path = systemd_unit_path(args.name)
+    if shutil.which("systemctl"):
+        if args.stop:
+            _systemctl_user("stop", unit, check=False)
+        _systemctl_user("disable", unit, check=False)
+    if unit_path.exists():
+        unit_path.unlink()
+        print(f"Removed {unit_path}")
+    else:
+        print(f"Service file not found: {unit_path}")
+    if shutil.which("systemctl"):
+        _systemctl_user("daemon-reload", check=False)
+
+
+def cmd_service_action(args: argparse.Namespace) -> None:
+    unit = systemd_unit_name(args.name)
+    _systemctl_user(args.action, unit)
+    print(f"{args.action} -> {unit}")
+
+
+def cmd_remove(args: argparse.Namespace) -> None:
+    entry = get_entry(args.name)
+    if is_mounted(entry.mount_path):
+        if not args.force:
+            raise CliError(
+                f"Mount '{args.name}' is mounted. Unmount first or use '--force' to attempt unmount automatically."
+            )
+        umount_args = argparse.Namespace(name=args.name)
+        cmd_umount(umount_args)
+    remove_entry(args.name)
+    print(f"Removed config for '{args.name}'")
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
+    checks = ["rclone", "systemctl", "fusermount3", "fusermount", "umount"]
+    for c in checks:
+        p = shutil.which(c)
+        print(f"{c}: {p or 'missing'}")
+    print(f"Config file: {CONFIG_FILE} ({'exists' if CONFIG_FILE.exists() else 'missing'})")
+    try:
+        proc = run(["rclone", "listremotes"], check=False, capture=True)
+        out = (proc.stdout or "").strip()
+        if proc.returncode == 0:
+            print("rclone remotes:")
+            print(out if out else "(none)")
+        else:
+            print("rclone remotes: unavailable (run 'rclone config')")
+    except CliError:
+        pass
+
+
+def cmd_show(args: argparse.Namespace) -> None:
+    entry = get_entry(args.name)
+    print(json.dumps(entry.to_dict(), indent=2, sort_keys=True))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Manage multiple Google Drive mounts on Linux using rclone + systemd user services.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    add = sub.add_parser("add", help="Add a mount configuration")
+    add.add_argument("name", help="Logical name, e.g. work")
+    add.add_argument("--remote", required=True, help="rclone remote, e.g. gdrive_work: or gdrive_work:Folder")
+    add.add_argument("--mount-point", required=True, help="Directory where the drive will be mounted")
+    add.add_argument("--allow-other", action="store_true", help="Pass --allow-other to rclone mount")
+    add.add_argument("--read-only", action="store_true", help="Mount read-only")
+    add.add_argument("--vfs-cache-mode", default="writes", help="rclone --vfs-cache-mode (default: writes)")
+    add.add_argument(
+        "--extra-arg",
+        action="append",
+        help="Extra argument passed to rclone mount (repeatable), e.g. --extra-arg=--drive-shared-with-me",
+    )
+    add.set_defaults(func=cmd_add)
+
+    ls = sub.add_parser("list", help="List configured mounts")
+    ls.set_defaults(func=cmd_list)
+
+    show = sub.add_parser("show", help="Show one mount config as JSON")
+    show.add_argument("name")
+    show.set_defaults(func=cmd_show)
+
+    mnt = sub.add_parser("mount", help="Mount a configured drive")
+    mnt.add_argument("name")
+    mnt.add_argument("--foreground", action="store_true", help="Run rclone in foreground (for systemd)")
+    mnt.set_defaults(func=cmd_mount)
+
+    umnt = sub.add_parser("umount", help="Unmount a configured drive")
+    umnt.add_argument("name")
+    umnt.set_defaults(func=cmd_umount)
+
+    status = sub.add_parser("status", help="Show mount and service status")
+    status.add_argument("name", nargs="?")
+    status.set_defaults(func=cmd_status)
+
+    rm = sub.add_parser("remove", help="Remove a mount configuration")
+    rm.add_argument("name")
+    rm.add_argument("--force", action="store_true", help="Unmount first if mounted")
+    rm.set_defaults(func=cmd_remove)
+
+    doctor = sub.add_parser("doctor", help="Check local dependencies and setup")
+    doctor.set_defaults(func=cmd_doctor)
+
+    svc = sub.add_parser("service", help="Manage systemd --user auto-mount service")
+    svc_sub = svc.add_subparsers(dest="service_cmd", required=True)
+
+    svc_install = svc_sub.add_parser("install", help="Install systemd user unit for a mount")
+    svc_install.add_argument("name")
+    svc_install.add_argument("--enable", action="store_true", help="Enable service after install")
+    svc_install.add_argument("--start", action="store_true", help="Start service after install")
+    svc_install.set_defaults(func=cmd_service_install)
+
+    svc_uninstall = svc_sub.add_parser("uninstall", help="Remove systemd user unit")
+    svc_uninstall.add_argument("name")
+    svc_uninstall.add_argument("--stop", action="store_true", help="Stop service before removal")
+    svc_uninstall.set_defaults(func=cmd_service_uninstall)
+
+    for action in ["start", "stop", "restart", "enable", "disable"]:
+        act = svc_sub.add_parser(action, help=f"{action} a systemd user service")
+        act.add_argument("name")
+        act.set_defaults(func=cmd_service_action, action=action)
+
+    svc_status = svc_sub.add_parser("status", help="systemd status for one service")
+    svc_status.add_argument("name")
+    svc_status.set_defaults(func=cmd_service_action, action="status")
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        args.func(args)
+        return 0
+    except CliError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+
